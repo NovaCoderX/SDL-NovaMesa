@@ -161,6 +161,13 @@ static int mywaitinit(struct mywaitdata *data, Uint32 timeout)
 	{
 		struct timerequest *req = timerReq[timeout < 100]; /* 0 = VBlank, 1 = MicroHz */
 
+		if (!req)
+		{
+			/* Timer not opened (SDL_StartTicks failed or not called yet). */
+			mywaitdone(data);
+			return -1;
+		}
+
 		data->port.mp_Node.ln_Type = NT_MSGPORT;
 		data->port.mp_Flags        = PA_SIGNAL;
 		data->port.mp_SigTask      = FindTask(NULL);
