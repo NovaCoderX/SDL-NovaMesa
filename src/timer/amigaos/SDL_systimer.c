@@ -28,11 +28,16 @@
 #include <proto/exec.h>
 #include <proto/timer.h>
 
-#include <time.h>
-
 extern void SDL_SYS_SetThreadPriority(SDL_Thread *thread, int priority);
 
 static struct MsgPort *msgPort = NULL;
+
+/* The proto/timer.h inline stubs (ReadEClock) require this exact global symbol */
+struct Device *TimerBase = NULL;
+
+/* EClock value at SDL_StartTicks() and the EClock frequency, for SDL_GetTicks */
+static struct EClockVal startClock;
+static ULONG eclockFreq = 1;
 
 // Used by Threads, can't be static!
 struct timerequest *timerReq[2] = { NULL, NULL };
@@ -47,6 +52,8 @@ static struct Task *timerParentTask = NULL;
    can ever see a dangling request or port. */
 static void free_ticks(void) {
 	int i;
+
+	TimerBase = NULL;
 
 	for (i = 1; i >= 0; i--) {
 		if (timerReq[i]) {
@@ -96,6 +103,14 @@ void SDL_StartTicks(void) {
 		free_ticks();
 		return;
 	}
+
+	TimerBase = timerReq[0]->tr_node.io_Device;
+
+	/* Capture the start time; SDL_GetTicks() counts from here */
+	eclockFreq = ReadEClock(&startClock);
+	if (!eclockFreq) {
+		eclockFreq = 1;
+	}
 }
 
 void SDL_FinishTicks(void) {
@@ -107,11 +122,18 @@ void SDL_FinishTicks(void) {
 }
 
 Uint32 SDL_GetTicks(void) {
-#if (__GNUC__ > 3)
-	return clock();
-#else
-	return clock() * 10;
-#endif
+	struct EClockVal now;
+	Uint64 delta;
+
+	if (!TimerBase) {
+		return 0; /* SDL_Init() not called yet, or already shut down */
+	}
+
+	ReadEClock(&now);
+	delta = (((Uint64) now.ev_hi << 32) | now.ev_lo)
+	      - (((Uint64) startClock.ev_hi << 32) | startClock.ev_lo);
+
+	return (Uint32) ((delta * 1000) / eclockFreq);
 }
 
 /* Slow path, only used if SDL_Delay() is called before SDL_Init() (or after
