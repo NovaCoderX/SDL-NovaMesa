@@ -131,7 +131,9 @@ struct mywaitdata
 	BOOL                pending;
 };
 
-#define FALLBACKSIGNAL SIGBREAKB_CTRL_E
+/* Used when a task has no free signal bit. Not CTRL_E (thread start handshake)
+   or CTRL_F (timer thread handshake), the same as the SDL2 port. */
+#define FALLBACKSIGNAL SIGBREAKB_CTRL_D
 
 
 
@@ -395,7 +397,7 @@ int SDL_SemWait(SDL_sem *sem)
 			if (signal == -1)
 			{
 				signal = FALLBACKSIGNAL;
-				SetSignal(1 << FALLBACKSIGNAL, 0);
+				SetSignal(0L, 1L << FALLBACKSIGNAL);
 			}
 			wn.sigmask = 1 << signal;
 
@@ -495,7 +497,7 @@ int SDL_SemWaitTimeout(SDL_sem *sem, Uint32 timeout)
 				if (signal == -1)
 				{
 					signal = FALLBACKSIGNAL;
-					SetSignal(1 << FALLBACKSIGNAL, 0);
+					SetSignal(0L, 1L << FALLBACKSIGNAL);
 				}
 				wn.sigmask = 1 << signal;
 
