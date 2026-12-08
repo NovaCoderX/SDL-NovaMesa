@@ -208,15 +208,16 @@ void SDL_SYS_WaitThread(SDL_Thread *thread)
 {
 	struct thread_hwdata *hwdata = (struct thread_hwdata *)thread->data;
 
+	/* Always on, not just with DEBUG_THREADS: the completion signal goes to
+	 * the creating task, so waiting from any other task hangs forever, and
+	 * this is the only explanation there will be. */
+	if (hwdata && hwdata->parent != FindTask(NULL))
+	{
+		SDL_LogWarningMsgchar("[SDL_SYS_WaitThread]: Waiting for thread %u from a different task to the one that created it, this will hang\n", thread->threadid);
+	}
+
 	if (hwdata && hwdata->sigAllocated)
 	{
-#ifdef DEBUG_THREADS
-		if (hwdata->parent != FindTask(NULL))
-		{
-			SDL_LogDebugMsgchar("[SDL_SYS_WaitThread]: Called from a different task to the one that created the thread, this will not work\n");
-		}
-#endif
-
 		/* Deliberately NOT clearing the bit first. If the thread has already
 		 * finished then its signal is sitting here waiting for us, and
 		 * throwing it away would block forever. Any stale signal was cleared
