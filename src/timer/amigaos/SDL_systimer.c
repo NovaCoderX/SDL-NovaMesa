@@ -28,11 +28,16 @@
 #include <proto/exec.h>
 #include <proto/timer.h>
 
-#include <time.h>
-
 extern void SDL_SYS_SetThreadPriority(SDL_Thread *thread, int priority);
 
 static struct MsgPort *msgPort = NULL;
+
+/* The proto/timer.h inline stubs (ReadEClock) require this exact global symbol */
+struct Device *TimerBase = NULL;
+
+/* EClock value at SDL_StartTicks() and the EClock frequency, for SDL_GetTicks */
+static struct EClockVal startClock;
+static ULONG eclockFreq = 1;
 
 // Used by Threads, can't be static!
 struct timerequest *timerReq[2] = { NULL, NULL };
@@ -41,6 +46,30 @@ struct timerequest *timerReq[2] = { NULL, NULL };
 static int timerThreadAlive = 0;
 static SDL_Thread *timerThread = NULL;
 static struct Task *timerParentTask = NULL;
+
+/* Closes and frees whatever SDL_StartTicks() managed to set up, leaving every
+   pointer NULL so that nothing (SDL_Delay, the semaphore code, SDL_FinishTicks)
+   can ever see a dangling request or port. */
+static void free_ticks(void) {
+	int i;
+
+	TimerBase = NULL;
+
+	for (i = 1; i >= 0; i--) {
+		if (timerReq[i]) {
+			if (timerReq[i]->tr_node.io_Device) {
+				CloseDevice((struct IORequest* )timerReq[i]);
+			}
+			DeleteIORequest((struct IORequest* )timerReq[i]);
+			timerReq[i] = NULL;
+		}
+	}
+
+	if (msgPort) {
+		DeleteMsgPort(msgPort);
+		msgPort = NULL;
+	}
+}
 
 void SDL_StartTicks(void) {
 #ifdef DEBUG_TIMERS
@@ -54,40 +83,33 @@ void SDL_StartTicks(void) {
 	}
 
 	timerReq[0] = (struct timerequest*) CreateIORequest(msgPort, sizeof(struct timerequest));
-	if (!timerReq[0]) {
-		SDL_SetError("Could not create IO Request for the Timer");
-		DeleteMsgPort(msgPort);
-		return;
-	}
-
 	timerReq[1] = (struct timerequest*) CreateIORequest(msgPort, sizeof(struct timerequest));
-	if (!timerReq[1]) {
+	if (!timerReq[0] || !timerReq[1]) {
 		SDL_SetError("Could not create IO Request for the Timer");
-		DeleteIORequest((struct IORequest* )timerReq[0]);
-		DeleteMsgPort(msgPort);
+		free_ticks();
 		return;
 	}
 
 	if (OpenDevice(TIMERNAME, UNIT_VBLANK, (struct IORequest *)timerReq[0], 0) != 0) {
+		timerReq[0]->tr_node.io_Device = NULL; /* not opened: don't CloseDevice it */
 		SDL_SetError("Can't open timer device UNIT_VBLANK");
-
-		DeleteIORequest((struct IORequest* )timerReq[0]);
-		DeleteIORequest((struct IORequest* )timerReq[1]);
-		DeleteMsgPort(msgPort);
+		free_ticks();
 		return;
 	}
 
 	if (OpenDevice(TIMERNAME, UNIT_MICROHZ, (struct IORequest *)timerReq[1], 0) != 0) {
+		timerReq[1]->tr_node.io_Device = NULL; /* not opened: don't CloseDevice it */
 		SDL_SetError("Can't open timer device UNIT_MICROHZ");
-
-		if (timerReq[0]->tr_node.io_Device) {
-			CloseDevice((struct IORequest* )timerReq[0]);
-		}
-
-		DeleteIORequest((struct IORequest* )timerReq[0]);
-		DeleteIORequest((struct IORequest* )timerReq[1]);
-		DeleteMsgPort(msgPort);
+		free_ticks();
 		return;
+	}
+
+	TimerBase = timerReq[0]->tr_node.io_Device;
+
+	/* Capture the start time; SDL_GetTicks() counts from here */
+	eclockFreq = ReadEClock(&startClock);
+	if (!eclockFreq) {
+		eclockFreq = 1;
 	}
 }
 
@@ -96,102 +118,94 @@ void SDL_FinishTicks(void) {
     SDL_LogDebugMsgchar("SDL_FinishTicks()\n");
 #endif
 
-	if (timerReq[1]) {
-		CloseDevice((struct IORequest* )timerReq[1]);
-		DeleteIORequest((struct IORequest* )timerReq[1]);
-		timerReq[1] = NULL;
-	}
-
-	if (timerReq[0]) {
-		CloseDevice((struct IORequest* )timerReq[0]);
-		DeleteIORequest((struct IORequest* )timerReq[0]);
-		timerReq[0] = NULL;
-	}
-
-	if (msgPort) {
-		DeleteMsgPort(msgPort);
-		msgPort = NULL;
-	}
+	free_ticks();
 }
 
 Uint32 SDL_GetTicks(void) {
-#if (__GNUC__ > 3)
-	return clock();
-#else
-	return clock() * 10;
-#endif
-}
+	struct EClockVal now;
+	Uint64 delta;
 
-static void delete_timer(struct timerequest *tr) {
-	struct MsgPort *mp;
-
-	if (tr) {
-		mp = tr->tr_node.io_Message.mn_ReplyPort;
-		if (mp) {
-			DeleteMsgPort(mp);
-		}
-
-		CloseDevice((struct IORequest* )tr);
-		DeleteIORequest((struct IORequest* )tr);
+	if (!TimerBase) {
+		return 0; /* SDL_Init() not called yet, or already shut down */
 	}
+
+	ReadEClock(&now);
+	delta = (((Uint64) now.ev_hi << 32) | now.ev_lo)
+	      - (((Uint64) startClock.ev_hi << 32) | startClock.ev_lo);
+
+	return (Uint32) ((delta * 1000) / eclockFreq);
 }
 
-static struct timerequest* create_timer(ULONG unit) {
+/* Slow path, only used if SDL_Delay() is called before SDL_Init() (or after
+   SDL_Quit()), when the shared UNIT_MICROHZ request isn't open. */
+static void slow_delay(struct timeval *tv) {
 	struct MsgPort *mp;
 	struct timerequest *tr;
 
 	mp = CreateMsgPort();
 	if (!mp) {
-		SDL_SetError("Could not create Message Port for the Timer");
-		return (NULL);
+		return;
 	}
 
 	tr = (struct timerequest*) CreateIORequest(mp, sizeof(struct timerequest));
-	if (!tr) {
-		SDL_SetError("Could not create IO Request for the Timer");
-		DeleteMsgPort(mp);
-		return NULL;
-	}
-
-	if (OpenDevice(TIMERNAME, unit, (struct IORequest *)tr, 0) != 0) {
-		SDL_SetError("Can't open timer device");
-		delete_timer(tr);
-		return NULL;
-	}
-
-	return tr;
-}
-
-static void wait_for_timer(struct timerequest *tr, struct timeval *tv) {
-	/* add a new timer request */
-	tr->tr_node.io_Command = TR_ADDREQUEST;
-
-	/* structure assignment */
-	tr->tr_time = *tv;
-
-	/* post request to the timer -- will go to sleep till done */
-	DoIO((struct IORequest* )tr);
-}
-
-static void time_delay(struct timeval *tv) {
-	struct timerequest *tr;
-
-	tr = create_timer(UNIT_MICROHZ);
 	if (tr) {
-		wait_for_timer(tr, tv);
-		delete_timer(tr);
+		if (OpenDevice(TIMERNAME, UNIT_MICROHZ, (struct IORequest *)tr, 0) == 0) {
+			tr->tr_node.io_Command = TR_ADDREQUEST;
+			tr->tr_time = *tv;
+			DoIO((struct IORequest* )tr);
+			CloseDevice((struct IORequest* )tr);
+		}
+		DeleteIORequest((struct IORequest* )tr);
 	}
+
+	DeleteMsgPort(mp);
 }
 
 void SDL_Delay(Uint32 ms) {
 	struct timeval tv;
+	struct MsgPort port;
+	struct timerequest req;
+	BYTE sigBit;
 
-	if (ms != 0) {
-		tv.tv_secs = ms / 1000;
-		tv.tv_micro = (ms % 1000) * 1000;
-
-		time_delay(&tv);
+	if (ms == 0) {
+		return;
 	}
+
+	tv.tv_secs = ms / 1000;
+	tv.tv_micro = (ms % 1000) * 1000;
+
+	/* Fast path: borrow the device/unit of the UNIT_MICROHZ request opened once
+	   in SDL_StartTicks(), with a reply port and signal bit private to the
+	   calling task. Nothing is opened or allocated beyond one signal bit, and it
+	   is safe to call from any SDL thread (same scheme as mywaitinit() in
+	   SDL_syssem.c). */
+	if (!timerReq[1] || (sigBit = AllocSignal(-1)) == -1) {
+		slow_delay(&tv);
+		return;
+	}
+
+	port.mp_Node.ln_Type = NT_MSGPORT;
+	port.mp_Node.ln_Pri = 0;
+	port.mp_Node.ln_Name = NULL;
+	port.mp_Flags = PA_SIGNAL;
+	port.mp_SigBit = (UBYTE) sigBit;
+	port.mp_SigTask = FindTask(NULL);
+	port.mp_MsgList.lh_Head = (struct Node *) &port.mp_MsgList.lh_Tail;
+	port.mp_MsgList.lh_Tail = NULL;
+	port.mp_MsgList.lh_TailPred = (struct Node *) &port.mp_MsgList.lh_Head;
+
+	req.tr_node.io_Message.mn_Node.ln_Type = NT_REPLYMSG;
+	req.tr_node.io_Message.mn_ReplyPort = &port;
+	req.tr_node.io_Message.mn_Length = sizeof(req);
+	req.tr_node.io_Device = timerReq[1]->tr_node.io_Device;
+	req.tr_node.io_Unit = timerReq[1]->tr_node.io_Unit;
+	req.tr_node.io_Command = TR_ADDREQUEST;
+	req.tr_node.io_Flags = 0;
+	req.tr_time = tv;
+
+	DoIO((struct IORequest* )&req);
+
+	FreeSignal(sigBit);
 }
 
 // Note - This executes in a seperate thread.
