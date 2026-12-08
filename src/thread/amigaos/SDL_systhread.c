@@ -210,10 +210,13 @@ void SDL_SYS_WaitThread(SDL_Thread *thread)
 
 	/* Always on, not just with DEBUG_THREADS: the completion signal goes to
 	 * the creating task, so waiting from any other task hangs forever, and
-	 * this is the only explanation there will be. */
+	 * this is the only explanation there will be. Logged as an error because
+	 * SDL_LogErrorMsgchar() closes SDL_error.txt after writing, so the
+	 * message is safely on disk before the hang; SDL_warning.txt stays open
+	 * and may not survive a reboot. */
 	if (hwdata && hwdata->parent != FindTask(NULL))
 	{
-		SDL_LogWarningMsgchar("[SDL_SYS_WaitThread]: Waiting for thread %u from a different task to the one that created it, this will hang\n", thread->threadid);
+		SDL_LogErrorMsgchar("[SDL_SYS_WaitThread]: Waiting for thread %u from a different task to the one that created it, this will hang\n", thread->threadid);
 	}
 
 	if (hwdata && hwdata->sigAllocated)
