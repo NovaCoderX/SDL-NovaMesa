@@ -43,7 +43,8 @@ static ULONG eclockFreq = 1;
 struct timerequest *timerReq[2] = { NULL, NULL };
 
 /* Data to handle a single periodic alarm */
-static int timerThreadAlive = 0;
+/* volatile: written by one task and polled by the other */
+static volatile int timerThreadAlive = 0;
 static SDL_Thread *timerThread = NULL;
 static struct Task *timerParentTask = NULL;
 
@@ -214,27 +215,25 @@ static int RunTimer(void *unused) {
 	struct timerequest *request = NULL;
 
 	port = CreateMsgPort();
-	if (!port) {
-		SDL_SetError("Could not create Message Port for the Timer");
-		return -1;
+	if (port) {
+		request = (struct timerequest*) CreateIORequest(port, sizeof(struct timerequest));
 	}
 
-	request = (struct timerequest*) CreateIORequest(port, sizeof(struct timerequest));
-	if (!request) {
-		SDL_SetError("Could not create IO Request for the Timer");
-		DeleteMsgPort(port);
-		port = NULL;
-		return -1;
-	}
+	if (!request || OpenDevice(TIMERNAME, UNIT_MICROHZ, (struct IORequest *)request, 0) != 0) {
+		/* Couldn't start. SDL_SYS_TimerInit() is waiting for us, so tell it
+		   rather than just returning, or SDL_Init() would hang forever. The
+		   request never opened, so it mustn't be CloseDevice()d. (No
+		   SDL_SetError() here: the error buffer is per thread, the parent
+		   sets the error.) */
+		if (request) {
+			DeleteIORequest((struct IORequest* )request);
+		}
+		if (port) {
+			DeleteMsgPort(port);
+		}
 
-	if (OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)request, 0) != 0) {
-		SDL_SetError("Can't open timer device UNIT_MICROHZ");
-		CloseDevice((struct IORequest* )request);
-		DeleteIORequest((struct IORequest* )request);
-		request = NULL;
-
-		DeleteMsgPort(port);
-		port = NULL;
+		timerThreadAlive = 0;
+		Signal(timerParentTask, SIGBREAKF_CTRL_F);
 		return -1;
 	}
 
@@ -262,20 +261,7 @@ static int RunTimer(void *unused) {
 
 	CloseDevice((struct IORequest* )request);
 	DeleteIORequest((struct IORequest* )request);
-	request = NULL;
-
 	DeleteMsgPort(port);
-	port = NULL;
-
-	if (timerThreadAlive) {
-		// There was a problem with the Timer thread (did not exit gracefully).
-		Forbid();
-
-		timerThreadAlive = 0;
-
-		// Wake up parent.
-		Signal(timerParentTask, SIGBREAKF_CTRL_F);
-	}
 
 	return 0;
 }
@@ -299,16 +285,20 @@ int SDL_SYS_TimerInit(void) {
 
 	timerThread = SDL_CreateThread(RunTimer, NULL);
 	if (!timerThread) {
+		timerThreadAlive = 0;
 		SDL_SetError("Thread creation failed for the Timer");
 		return -1;
 	}
 
-	/* Waits for the child thread to be ready */
+	/* Waits for the child thread to be ready (or to have failed) */
 	Wait(SIGBREAKF_CTRL_F);
 
 	if (!timerThreadAlive) /* the thread quit too early */
 	{
+		/* Reap it, which also frees its bookkeeping and completion signal */
+		SDL_WaitThread(timerThread, NULL);
 		timerThread = NULL;
+		SDL_SetError("Timer thread failed to start (out of memory or timer.device unavailable)");
 		return -1;
 	}
 

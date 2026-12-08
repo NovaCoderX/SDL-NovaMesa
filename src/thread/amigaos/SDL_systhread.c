@@ -107,7 +107,15 @@ static Uint32 RunThread(char *args __asm("a0")) {
 
 	SDL_SYS_RunThread(data);
 
-    // Tell the parent that the child thread has finished processing.
+    /* Tell the parent that the child thread has finished processing.
+     *
+     * Forbid() first: this code lives in the program's own hunks, and once
+     * the parent sees the signal it may finish SDL_Quit() and exit, which
+     * unloads them. With task switching off the parent can't run until we
+     * have returned into the ROM process-exit code (any Wait() in there
+     * breaks the Forbid(), but by then nothing of ours is left to run), so
+     * we never execute freed code. */
+    Forbid();
     Signal(parent, doneSignal);
 
     return(0);
