@@ -22,43 +22,44 @@
 
 
 
-/* An implementation of mutexes using semaphores */
+/* An implementation of mutexes using exec SignalSemaphores.
+ *
+ * This used to be built on an SDL_sem, whose wait gives up when the task
+ * receives CTRL-C. SDL_mutexP() ignored that and carried on as if it held
+ * the lock, so the following SDL_mutexV() raised the count to 2 and the mutex
+ * stopped excluding anybody (e.g. CTRL-C in the Shell while the main task was
+ * waiting for the event queue lock). A SignalSemaphore can't be interrupted,
+ * nests for the owning task by itself, and is the same as the SDL2 port. */
 #include "SDL.h"
 #include "SDL_error.h"
 #include "SDL_mutex.h"
 #include "../SDL_thread_c.h"
 
+#include <exec/semaphores.h>
+#include <proto/exec.h>
 
 struct SDL_mutex {
-	int recursive;
-	Uint32 owner;
-	SDL_sem *sem;
+	struct SignalSemaphore sem;
 };
 
 /* Create a mutex */
 SDL_mutex *SDL_CreateMutex(void)
 {
 	SDL_mutex *mutex;
-	
+
 #ifdef DEBUG_THREADS
 	SDL_LogDebugMsgchar("SDL_CreateMutex()\n");
-#endif	
-    
+#endif
+
 #ifdef DISABLE_THREADS
-    SDL_LogWarningMsgchar("Threading is disabled\n");
-    return NULL;
+	SDL_LogWarningMsgchar("Threading is disabled\n");
+	return NULL;
 #else
 	/* Allocate mutex memory */
 	mutex = (SDL_mutex *)SDL_malloc(sizeof(*mutex));
 	if ( mutex ) {
-		/* Create the mutex semaphore, with initial value 1 */
-		mutex->sem = SDL_CreateSemaphore(1);
-		mutex->recursive = 0;
-		mutex->owner = 0;
-		if ( ! mutex->sem ) {
-			free(mutex);
-			mutex = NULL;
-		}
+		SDL_memset(mutex, 0, sizeof(*mutex));
+		InitSemaphore(&mutex->sem);
 	} else {
 		SDL_OutOfMemory();
 	}
@@ -75,39 +76,24 @@ void SDL_DestroyMutex(SDL_mutex *mutex)
 #endif
 
 	if ( mutex ) {
-		if ( mutex->sem ) {
-			SDL_DestroySemaphore(mutex->sem);
-		}
-		free(mutex);
+		SDL_free(mutex);
 	}
-} 
+}
 
-/* Lock the semaphore */
+/* Lock the mutex */
 int SDL_mutexP(SDL_mutex *mutex)
 {
 #ifdef DISABLE_THREADS
 	SDL_LogWarningMsgchar("Threading is disabled\n");
-    return 0;
+	return 0;
 #else
-	Uint32 this_thread;
-
 	if ( mutex == NULL ) {
 		SDL_SetError("Passed a NULL mutex");
 		return -1;
 	}
 
-	this_thread = SDL_ThreadID();
-	if ( mutex->owner == this_thread ) {
-		++mutex->recursive;
-	} else {
-		/* The order of operations is important.
-		   We set the locking thread id after we obtain the lock
-		   so unlocks from other threads will fail.
-		*/
-		SDL_SemWait(mutex->sem);
-		mutex->owner = this_thread;
-		mutex->recursive = 0;
-	}
+	/* Nests if this task already holds it */
+	ObtainSemaphore(&mutex->sem);
 
 	return 0;
 #endif /* DISABLE_THREADS */
@@ -118,30 +104,23 @@ int SDL_mutexV(SDL_mutex *mutex)
 {
 #ifdef DISABLE_THREADS
 	SDL_LogWarningMsgchar("[SDL_mutexV]: Threading is disabled\n");
-    return 0;
+	return 0;
 #else
 	if ( mutex == NULL ) {
 		SDL_SetError("Passed a NULL mutex");
 		return -1;
 	}
 
-	/* If we don't own the mutex, we can't unlock it */
-	if ( SDL_ThreadID() != mutex->owner ) {
+	/* If we don't own the mutex, we can't unlock it: releasing a
+	   SignalSemaphore that another task holds would corrupt it. Reading
+	   ss_Owner unlocked is safe here, it can only equal us if we hold it. */
+	if ( mutex->sem.ss_Owner != FindTask(NULL) ) {
 		SDL_SetError("mutex not owned by this thread");
 		return -1;
 	}
 
-	if ( mutex->recursive ) {
-		--mutex->recursive;
-	} else {
-		/* The order of operations is important.
-		   First reset the owner so another thread doesn't lock
-		   the mutex and set the ownership before we reset it,
-		   then release the lock semaphore.
-		 */
-		mutex->owner = 0;
-		SDL_SemPost(mutex->sem);
-	}
+	ReleaseSemaphore(&mutex->sem);
+
 	return 0;
 #endif /* DISABLE_THREADS */
 }

@@ -27,10 +27,27 @@
 // Amiga includes.
 #include <proto/exec.h>
 #include <proto/timer.h>
+#include <exec/ports.h>
 
 extern void SDL_SYS_SetThreadPriority(SDL_Thread *thread, int priority);
 
-static struct MsgPort *msgPort = NULL;
+/* Reply port for the two shared requests. They never do any I/O themselves,
+   they only lend their io_Device/io_Unit to SDL_Delay(), the semaphore
+   timeouts and the timer thread (which reply to ports of their own), so this
+   port needs no signal bit: PA_IGNORE, no owning task. A CreateMsgPort() port
+   would take a signal bit from the task calling SDL_Init(), and SDL_Quit()
+   from a different task would then free a bit it never allocated. */
+static struct MsgPort msgPort;
+
+static void init_msgport(void) {
+	SDL_memset(&msgPort, 0, sizeof(msgPort));
+	msgPort.mp_Node.ln_Type = NT_MSGPORT;
+	msgPort.mp_Flags = PA_IGNORE;
+	msgPort.mp_SigTask = NULL;
+	msgPort.mp_MsgList.lh_Head = (struct Node *) &msgPort.mp_MsgList.lh_Tail;
+	msgPort.mp_MsgList.lh_Tail = NULL;
+	msgPort.mp_MsgList.lh_TailPred = (struct Node *) &msgPort.mp_MsgList.lh_Head;
+}
 
 /* The proto/timer.h inline stubs (ReadEClock) require this exact global symbol */
 struct Device *TimerBase = NULL;
@@ -43,7 +60,8 @@ static ULONG eclockFreq = 1;
 struct timerequest *timerReq[2] = { NULL, NULL };
 
 /* Data to handle a single periodic alarm */
-static int timerThreadAlive = 0;
+/* volatile: written by one task and polled by the other */
+static volatile int timerThreadAlive = 0;
 static SDL_Thread *timerThread = NULL;
 static struct Task *timerParentTask = NULL;
 
@@ -64,11 +82,6 @@ static void free_ticks(void) {
 			timerReq[i] = NULL;
 		}
 	}
-
-	if (msgPort) {
-		DeleteMsgPort(msgPort);
-		msgPort = NULL;
-	}
 }
 
 void SDL_StartTicks(void) {
@@ -76,14 +89,10 @@ void SDL_StartTicks(void) {
     SDL_LogDebugMsgchar("SDL_StartTicks()\n");
 #endif
 
-	msgPort = CreateMsgPort();
-	if (!msgPort) {
-		SDL_SetError("Could not create Message Port for the Timer");
-		return;
-	}
+	init_msgport();
 
-	timerReq[0] = (struct timerequest*) CreateIORequest(msgPort, sizeof(struct timerequest));
-	timerReq[1] = (struct timerequest*) CreateIORequest(msgPort, sizeof(struct timerequest));
+	timerReq[0] = (struct timerequest*) CreateIORequest(&msgPort, sizeof(struct timerequest));
+	timerReq[1] = (struct timerequest*) CreateIORequest(&msgPort, sizeof(struct timerequest));
 	if (!timerReq[0] || !timerReq[1]) {
 		SDL_SetError("Could not create IO Request for the Timer");
 		free_ticks();
@@ -213,31 +222,34 @@ static int RunTimer(void *unused) {
 	struct MsgPort *port = NULL;
 	struct timerequest *request = NULL;
 
-	port = CreateMsgPort();
-	if (!port) {
-		SDL_SetError("Could not create Message Port for the Timer");
-		return -1;
+	/* Borrow the device/unit of the UNIT_MICROHZ request opened once in
+	   SDL_StartTicks(), as SDL_Delay() does, with a reply port (and so a
+	   signal bit) of this task's own. Nothing is opened, so nothing is
+	   CloseDevice()d below. SDL_TimerQuit() stops this thread before
+	   SDL_FinishTicks() closes the shared request. */
+	if (timerReq[1]) {
+		port = CreateMsgPort();
+		if (port) {
+			request = (struct timerequest*) CreateIORequest(port, sizeof(struct timerequest));
+		}
 	}
 
-	request = (struct timerequest*) CreateIORequest(port, sizeof(struct timerequest));
 	if (!request) {
-		SDL_SetError("Could not create IO Request for the Timer");
-		DeleteMsgPort(port);
-		port = NULL;
+		/* Couldn't start. SDL_SYS_TimerInit() is waiting for us, so tell it
+		   rather than just returning, or SDL_Init() would hang forever. (No
+		   SDL_SetError() here: the error buffer is per thread, the parent
+		   sets the error.) */
+		if (port) {
+			DeleteMsgPort(port);
+		}
+
+		timerThreadAlive = 0;
+		Signal(timerParentTask, SIGBREAKF_CTRL_F);
 		return -1;
 	}
 
-	if (OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)request, 0) != 0) {
-		SDL_SetError("Can't open timer device UNIT_MICROHZ");
-		CloseDevice((struct IORequest* )request);
-		DeleteIORequest((struct IORequest* )request);
-		request = NULL;
-
-		DeleteMsgPort(port);
-		port = NULL;
-		return -1;
-	}
-
+	request->tr_node.io_Device = timerReq[1]->tr_node.io_Device;
+	request->tr_node.io_Unit = timerReq[1]->tr_node.io_Unit;
 	request->tr_node.io_Command = TR_ADDREQUEST;
 
 	// Signal parent thread that we are ready to go.
@@ -260,22 +272,8 @@ static int RunTimer(void *unused) {
 
 	}
 
-	CloseDevice((struct IORequest* )request);
 	DeleteIORequest((struct IORequest* )request);
-	request = NULL;
-
 	DeleteMsgPort(port);
-	port = NULL;
-
-	if (timerThreadAlive) {
-		// There was a problem with the Timer thread (did not exit gracefully).
-		Forbid();
-
-		timerThreadAlive = 0;
-
-		// Wake up parent.
-		Signal(timerParentTask, SIGBREAKF_CTRL_F);
-	}
 
 	return 0;
 }
@@ -299,16 +297,20 @@ int SDL_SYS_TimerInit(void) {
 
 	timerThread = SDL_CreateThread(RunTimer, NULL);
 	if (!timerThread) {
+		timerThreadAlive = 0;
 		SDL_SetError("Thread creation failed for the Timer");
 		return -1;
 	}
 
-	/* Waits for the child thread to be ready */
+	/* Waits for the child thread to be ready (or to have failed) */
 	Wait(SIGBREAKF_CTRL_F);
 
 	if (!timerThreadAlive) /* the thread quit too early */
 	{
+		/* Reap it, which also frees its bookkeeping and completion signal */
+		SDL_WaitThread(timerThread, NULL);
 		timerThread = NULL;
+		SDL_SetError("Timer thread failed to start (out of memory or timer.device not open)");
 		return -1;
 	}
 

@@ -107,7 +107,15 @@ static Uint32 RunThread(char *args __asm("a0")) {
 
 	SDL_SYS_RunThread(data);
 
-    // Tell the parent that the child thread has finished processing.
+    /* Tell the parent that the child thread has finished processing.
+     *
+     * Forbid() first: this code lives in the program's own hunks, and once
+     * the parent sees the signal it may finish SDL_Quit() and exit, which
+     * unloads them. With task switching off the parent can't run until we
+     * have returned into the ROM process-exit code (any Wait() in there
+     * breaks the Forbid(), but by then nothing of ours is left to run), so
+     * we never execute freed code. */
+    Forbid();
     Signal(parent, doneSignal);
 
     return(0);
@@ -200,15 +208,19 @@ void SDL_SYS_WaitThread(SDL_Thread *thread)
 {
 	struct thread_hwdata *hwdata = (struct thread_hwdata *)thread->data;
 
+	/* Always on, not just with DEBUG_THREADS: the completion signal goes to
+	 * the creating task, so waiting from any other task hangs forever, and
+	 * this is the only explanation there will be. Logged as an error because
+	 * SDL_LogErrorMsgchar() closes SDL_error.txt after writing, so the
+	 * message is safely on disk before the hang; SDL_warning.txt stays open
+	 * and may not survive a reboot. */
+	if (hwdata && hwdata->parent != FindTask(NULL))
+	{
+		SDL_LogErrorMsgchar("[SDL_SYS_WaitThread]: Waiting for thread %u from a different task to the one that created it, this will hang\n", thread->threadid);
+	}
+
 	if (hwdata && hwdata->sigAllocated)
 	{
-#ifdef DEBUG_THREADS
-		if (hwdata->parent != FindTask(NULL))
-		{
-			SDL_LogDebugMsgchar("[SDL_SYS_WaitThread]: Called from a different task to the one that created the thread, this will not work\n");
-		}
-#endif
-
 		/* Deliberately NOT clearing the bit first. If the thread has already
 		 * finished then its signal is sitting here waiting for us, and
 		 * throwing it away would block forever. Any stale signal was cleared

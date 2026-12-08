@@ -26,11 +26,12 @@
 
 #if !SDL_THREADS_DISABLED
 
+#include <exec/semaphores.h>
+
+/* Must match SDL_sysmutex.c */
 struct SDL_mutex {
-	int recursive;
-	Uint32 owner;
-	SDL_sem *sem;
-};	
+	struct SignalSemaphore sem;
+};
 
 #endif
 
